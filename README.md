@@ -1,4 +1,14 @@
-# VeriLoop
+<div align="center">
+  <img src="assets/veriloop-icon.svg" alt="VeriLoop Icon" width="84" height="84" />
+  <h1>VeriLoop</h1>
+  <p><strong>Adaptive Agentic RAG, NLI Verification &amp; Self-Correcting Reasoning Loop</strong></p>
+  <p>
+    <a href="docs/user-guide.md">User Guide</a> &bull;
+    <a href="https://github.com/Kennny7/evalgrid">EvalGrid</a> &bull;
+    <a href="https://github.com/Kennny7/schemapulse">SchemaPulse</a> &bull;
+    <a href="LICENSE">MIT License</a>
+  </p>
+</div>
 
 **Version:** `v0.1.0` | **License:** MIT | **Stack:** FastAPI, LangGraph, YugabyteDB, Milvus, MinIO, Redis, Langfuse, ELK, Angular
 
