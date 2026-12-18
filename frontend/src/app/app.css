@@ -1,0 +1,4 @@
+/* Component-scoped overrides (core theme tokens live in src/styles.css) */
+:host {
+  display: block;
+}
