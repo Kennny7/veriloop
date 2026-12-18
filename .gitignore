@@ -1,0 +1,48 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+RELEASE_SECRETS.env
+
+# Local databases & logs
+*.db
+*.sqlite
+*.sqlite3
+logs/
+*.log
+data/local_objects/
+data/milvus/
+data/minio/
+data/yugabyte/
+data/elasticsearch/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.angular/
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Private maintainer documentation (never commit)
+docs/private/
+PRIVATE_*.md
+docs/PRIVATE_*.md
+DISTRIBUTION_AND_MONETIZATION.md
