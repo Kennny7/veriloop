@@ -1,0 +1,600 @@
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <h1>VeriLoop Gateway <span class="badge">v0.1.0</span></h1>
+      <p>Adaptive Agentic RAG, NLI Hallucination Auditing, and Self-Correcting Rule Memory</p>
+    </div>
+    <div class="topbar-actions">
+      <label for="theme-select" class="small muted">Theme</label>
+      <select
+        id="theme-select"
+        aria-label="Color theme"
+        [ngModel]="themeMode()"
+        (ngModelChange)="setTheme($event)"
+        style="width: auto"
+      >
+        <option value="light dark">System</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+      @if (currentUser(); as user) {
+        <span class="badge badge-ok">{{ user.email }} ({{ user.role }})</span>
+        <button type="button" class="btn" (click)="signOut()">Sign Out</button>
+      } @else {
+        <button type="button" class="btn" (click)="setTab('auth')">Sign In</button>
+      }
+    </div>
+  </header>
+
+  <nav class="nav-tabs" aria-label="Main workspace tabs">
+    <button type="button" class="tab-btn" [class.active]="activeTab() === 'query'" (click)="setTab('query')">
+      Live Demo (/query)
+    </button>
+    <button type="button" class="tab-btn" [class.active]="activeTab() === 'verify'" (click)="setTab('verify')">
+      Hallucination Auditor (/verify)
+    </button>
+    <button type="button" class="tab-btn" [class.active]="activeTab() === 'governance'" (click)="setTab('governance')">
+      Rules &amp; Metadata
+    </button>
+    <button type="button" class="tab-btn" [class.active]="activeTab() === 'logs'" (click)="setTab('logs')">
+      Logs &amp; Health
+    </button>
+    <button type="button" class="tab-btn" [class.active]="activeTab() === 'auth'" (click)="setTab('auth')">
+      Account &amp; Auth
+    </button>
+  </nav>
+
+  @if (errorMsg()) {
+    <div class="alert alert-err" role="alert">{{ errorMsg() }}</div>
+  }
+  @if (noticeMsg()) {
+    <div class="alert alert-ok" role="status">{{ noticeMsg() }}</div>
+  }
+
+  <!-- TAB 1: LIVE DEMO (/query) -->
+  @if (activeTab() === 'query') {
+    <section class="card" aria-labelledby="demo-heading">
+      <h2 id="demo-heading">One-Click Live Demo Scenarios</h2>
+      <p class="small muted">Each preset runs against real Nobel Prize API v2.1 and Wikipedia records.</p>
+      <div class="preset-row">
+        @for (p of presets(); track p.id) {
+          <button type="button" class="btn" (click)="applyPreset(p)" [title]="p.description">
+            [{{ p.pillar }}] {{ p.title }}
+          </button>
+        }
+      </div>
+
+      <form (ngSubmit)="submitQuery()">
+        <div class="field">
+          <label for="query-input">Query Prompt</label>
+          <span class="hint">Try a 2-word keyword query, a count/group-by SQL question, DROP TABLE, or an ambiguous query.</span>
+          <textarea
+            id="query-input"
+            name="query"
+            [(ngModel)]="queryText"
+            required
+            placeholder="Ask a question..."
+          ></textarea>
+        </div>
+
+        <div class="row-inline" style="margin-bottom: 0.75rem">
+          <label class="small">
+            Max Retries
+            <select name="maxRetries" [(ngModel)]="maxRetries" style="width: auto; margin-left: 0.35rem">
+              <option [ngValue]="0">0</option>
+              <option [ngValue]="1">1</option>
+              <option [ngValue]="2">2</option>
+              <option [ngValue]="3">3</option>
+            </select>
+          </label>
+
+          <label class="small">
+            Route
+            <select name="forceRoute" [(ngModel)]="forceRoute" style="width: auto; margin-left: 0.35rem">
+              <option value="auto">Auto (Adaptive)</option>
+              <option value="hybrid">Hybrid (Vector + BM25)</option>
+              <option value="hybrid_plus_sql">Hybrid + Guarded SQL</option>
+              <option value="sql">SQL Only</option>
+            </select>
+          </label>
+
+          <label class="small row-inline" style="gap: 0.35rem">
+            <input type="checkbox" name="strictMode" [(ngModel)]="strictMode" />
+            Strict Grounding Gate
+          </label>
+
+          <button type="submit" class="btn btn-primary" [disabled]="busy()">
+            {{ busy() ? 'Running Pipeline...' : 'Run /query Pipeline' }}
+          </button>
+        </div>
+      </form>
+    </section>
+
+    @if (queryResult(); as res) {
+      <section class="card">
+        <div class="row-inline" style="justify-content: space-between; margin-bottom: 0.75rem">
+          <h2>Grounded Response</h2>
+          <span [class]="statusBadgeClass(res.status)">{{ res.status }}</span>
+        </div>
+
+        <p style="font-size: 1.02rem; margin: 0 0 1rem">{{ res.final_answer }}</p>
+
+        <div class="grid-4" style="margin-bottom: 1rem">
+          <div class="stat-box">
+            <div class="stat-label">Grounding Score</div>
+            <div class="stat-value">{{ (res.grounding_score * 100).toFixed(0) }}%</div>
+            <div class="meter"><div class="meter-fill" [style.width.%]="res.grounding_score * 100"></div></div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Route &amp; Mode</div>
+            <div class="stat-value mono">{{ res.retrieval_plan.route }}</div>
+            <div class="small muted">{{ res.retrieval_plan.is_short_query ? 'Short query tuned' : 'Standard query' }}</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Iterations</div>
+            <div class="stat-value">{{ res.iterations }}</div>
+            <div class="small muted">{{ res.rule_ids_applied.length }} rule(s) applied</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Latency</div>
+            <div class="stat-value">{{ res.latency_ms.toFixed(0) }} ms</div>
+            <div class="small muted mono">{{ res.trace_id }}</div>
+          </div>
+        </div>
+
+        <div class="accordion">
+          <details class="panel" open>
+            <summary>Pillar 1: Retrieval Plan &amp; Dynamic Thresholds</summary>
+            <div class="panel-body">
+              <p class="small">{{ res.retrieval_plan.reasoning }}</p>
+              <div class="grid-4">
+                <div class="stat-box"><div class="stat-label">Tokens</div><div class="stat-value">{{ res.retrieval_plan.token_count }}</div></div>
+                <div class="stat-box"><div class="stat-label">Vector Threshold</div><div class="stat-value">{{ res.retrieval_plan.vector_threshold }}</div></div>
+                <div class="stat-box"><div class="stat-label">Top-K Recall</div><div class="stat-value">{{ res.retrieval_plan.top_k }}</div></div>
+                <div class="stat-box"><div class="stat-label">Dense / BM25</div><div class="stat-value">{{ res.retrieval_plan.dense_weight }} / {{ res.retrieval_plan.bm25_weight }}</div></div>
+              </div>
+              <p class="small mono" style="margin-top: 0.65rem">Effective Query: {{ res.retrieval_plan.effective_query }}</p>
+            </div>
+          </details>
+
+          @if (res.sql_trace; as sql) {
+            <details class="panel" open>
+              <summary>Text-to-SQL Guardrail Trace ({{ sql.validated ? 'Validated Read-Only' : 'Blocked' }})</summary>
+              <div class="panel-body">
+                @if (sql.generated_sql) {
+                  <pre class="code-block">{{ sql.generated_sql }}</pre>
+                }
+                @if (sql.blocked_reason) {
+                  <div class="alert alert-err">{{ sql.blocked_reason }}</div>
+                }
+                <p class="small muted">Tables: {{ sql.referenced_tables.join(', ') || 'none' }} | Rows returned: {{ sql.row_count }}</p>
+              </div>
+            </details>
+          }
+
+          <details class="panel" open>
+            <summary>Pillar 3: LangGraph Thinking Trace ({{ res.thinking_trace.length }} steps)</summary>
+            <div class="panel-body accordion">
+              @for (step of res.thinking_trace; track $index) {
+                <details class="panel">
+                  <summary>
+                    <span [class]="statusBadgeClass(step.status)">{{ step.status }}</span>
+                    [Iter {{ step.iteration }}] {{ step.stage }} - {{ step.summary }} ({{ step.duration_ms }} ms)
+                  </summary>
+                  <div class="panel-body">
+                    <pre class="code-block">{{ prettyJson(step.details) }}</pre>
+                  </div>
+                </details>
+              }
+            </div>
+          </details>
+
+          <details class="panel">
+            <summary>Pillar 2: Claim-by-Claim NLI Audit ({{ res.audit.claims.length }} claim(s))</summary>
+            <div class="panel-body">
+              <div tabindex="0" role="region" aria-labelledby="query-claims-caption" class="table-wrapper">
+                <table class="data-table">
+                  <caption id="query-claims-caption">Extracted claims and entailment scores</caption>
+                  <thead>
+                    <tr>
+                      <th>Claim</th>
+                      <th>Verdict</th>
+                      <th>Entail</th>
+                      <th>Contra</th>
+                      <th>Method &amp; Note</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    @for (c of res.audit.claims; track $index) {
+                      <tr>
+                        <th>{{ c.claim }}</th>
+                        <td><span [class]="statusBadgeClass(c.verdict)">{{ c.verdict }}</span></td>
+                        <td>{{ c.entailment_score.toFixed(2) }}</td>
+                        <td>{{ c.contradiction_score.toFixed(2) }}</td>
+                        <td class="small">{{ c.method }} - {{ c.note }}</td>
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+
+          <details class="panel">
+            <summary>Retrieved Evidence Chunks ({{ res.evidence.length }})</summary>
+            <div class="panel-body">
+              <div tabindex="0" role="region" aria-labelledby="evidence-caption" class="table-wrapper">
+                <table class="data-table">
+                  <caption id="evidence-caption">Reranked source records fetched from DB</caption>
+                  <thead>
+                    <tr>
+                      <th>Title</th>
+                      <th>Type</th>
+                      <th>Dense</th>
+                      <th>BM25</th>
+                      <th>Rerank</th>
+                      <th>Excerpt</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    @for (ev of res.evidence; track ev.chunk_id) {
+                      <tr>
+                        <th>{{ ev.title }}</th>
+                        <td>{{ ev.source_type }}</td>
+                        <td>{{ ev.dense_score.toFixed(2) }}</td>
+                        <td>{{ ev.bm25_score.toFixed(2) }}</td>
+                        <td>{{ ev.rerank_score.toFixed(2) }}</td>
+                        <td class="small">{{ ev.content }}</td>
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+        </div>
+      </section>
+    }
+  }
+
+  <!-- TAB 2: HALLUCINATION AUDITOR (/verify) -->
+  @if (activeTab() === 'verify') {
+    <section class="card">
+      <h2>Standalone Claim-to-Context NLI Auditor</h2>
+      <p class="small muted">Paste any LLM draft answer to verify every factual claim against database records before showing it to users.</p>
+      <form (ngSubmit)="submitVerify()">
+        <div class="field">
+          <label for="verify-claim">Claim or Draft LLM Answer</label>
+          <textarea id="verify-claim" name="verifyClaim" [(ngModel)]="verifyClaim" required></textarea>
+        </div>
+        <div class="field">
+          <label for="verify-ctx-query">Database Lookup Query (optional)</label>
+          <input type="text" id="verify-ctx-query" name="verifyContextQuery" [(ngModel)]="verifyContextQuery" />
+        </div>
+        <div class="field">
+          <label for="verify-manual">Manual Context Override (optional, separate blocks with a line containing ---)</label>
+          <textarea id="verify-manual" name="verifyManualContexts" [(ngModel)]="verifyManualContexts"></textarea>
+        </div>
+        <button type="submit" class="btn btn-primary" [disabled]="busy()">
+          {{ busy() ? 'Auditing...' : 'Audit Claims (/verify)' }}
+        </button>
+      </form>
+    </section>
+
+    @if (verifyResult(); as v) {
+      <section class="card">
+        <div class="row-inline" style="justify-content: space-between; margin-bottom: 0.75rem">
+          <h2>Audit Verdict</h2>
+          <span [class]="statusBadgeClass(v.audit.overall_status)">{{ v.audit.overall_status }}</span>
+        </div>
+        <p><strong>Gate Output:</strong> {{ v.audit.final_answer }}</p>
+        <p class="small muted">Grounding Score: {{ (v.audit.grounding_score * 100).toFixed(0) }}% | Entailed: {{ v.audit.entailed_count }} | Contradicted: {{ v.audit.contradicted_count }} | Unsupported: {{ v.audit.unsupported_count }}</p>
+
+        <div tabindex="0" role="region" aria-labelledby="verify-table-caption" class="table-wrapper">
+          <table class="data-table">
+            <caption id="verify-table-caption">NLI claim verification results</caption>
+            <thead>
+              <tr>
+                <th>Claim</th>
+                <th>Verdict</th>
+                <th>Entail</th>
+                <th>Contra</th>
+                <th>Reason</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (c of v.audit.claims; track $index) {
+                <tr>
+                  <th>{{ c.claim }}</th>
+                  <td><span [class]="statusBadgeClass(c.verdict)">{{ c.verdict }}</span></td>
+                  <td>{{ c.entailment_score.toFixed(2) }}</td>
+                  <td>{{ c.contradiction_score.toFixed(2) }}</td>
+                  <td class="small">{{ c.method }} - {{ c.note }}</td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+    }
+  }
+
+  <!-- TAB 3: GOVERNANCE (RULES & METADATA) -->
+  @if (activeTab() === 'governance') {
+    <section class="card">
+      <div class="row-inline" style="justify-content: space-between; margin-bottom: 0.75rem">
+        <h2>Persistent Ontology &amp; Disambiguation Rules</h2>
+        @if (isAdmin()) {
+          <div class="row-inline">
+            <button type="button" class="btn" (click)="triggerSeed(false)" [disabled]="busy()">Re-index Seed Data</button>
+            <button type="button" class="btn btn-primary" (click)="triggerSeed(true)" [disabled]="busy()">Refresh From Nobel API</button>
+          </div>
+        } @else {
+          <span class="badge badge-warn">Sign in as Admin to edit rules or catalog</span>
+        }
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="rules-caption" class="table-wrapper">
+        <table class="data-table">
+          <caption id="rules-caption">Stored rules injected into LangGraph planner</caption>
+          <thead>
+            <tr>
+              <th>Pattern</th>
+              <th>Type</th>
+              <th>Source</th>
+              <th>Hits</th>
+              <th>Status</th>
+              <th>Instruction</th>
+              @if (isAdmin()) {
+                <th>Actions</th>
+              }
+            </tr>
+          </thead>
+          <tbody>
+            @for (r of rules(); track r.rule_id) {
+              <tr>
+                <th class="mono">{{ r.pattern }}</th>
+                <td>{{ r.rule_type }}</td>
+                <td>{{ r.source }}</td>
+                <td>{{ r.hit_count }}</td>
+                <td><span [class]="r.active ? 'badge badge-ok' : 'badge badge-warn'">{{ r.active ? 'active' : 'paused' }}</span></td>
+                <td class="small">{{ r.instruction }}</td>
+                @if (isAdmin()) {
+                  <td>
+                    <div class="row-inline" style="gap: 0.35rem">
+                      <button type="button" class="btn small" (click)="toggleRule(r)">{{ r.active ? 'Pause' : 'Enable' }}</button>
+                      <button type="button" class="btn btn-danger small" (click)="openDeleteRuleDialog(r)">Delete</button>
+                    </div>
+                  </td>
+                }
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Text-to-SQL Metadata Catalog Allowlist</h2>
+      <div tabindex="0" role="region" aria-labelledby="meta-caption" class="table-wrapper">
+        <table class="data-table">
+          <caption id="meta-caption">Approved tables and columns for read-only SQL generation</caption>
+          <thead>
+            <tr>
+              <th>Table</th>
+              <th>Rows</th>
+              <th>Allowed Columns</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (m of metadataTables(); track m.table_name) {
+              <tr>
+                <th class="mono">{{ m.table_name }}</th>
+                <td>{{ m.row_count }}</td>
+                <td class="small mono">{{ m.allowed_columns.join(', ') }}</td>
+                <td class="small">{{ m.description }}</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    @if (isAdmin()) {
+      <div class="grid-2">
+        <section class="card">
+          <h3>Add Ontology Rule</h3>
+          <form (ngSubmit)="submitNewRule()">
+            <div class="field">
+              <label for="rule-pattern">Match Pattern</label>
+              <input id="rule-pattern" type="text" name="pattern" [(ngModel)]="newRulePattern" required placeholder="e.g., neural network prize" />
+            </div>
+            <div class="field">
+              <label for="rule-type">Rule Type</label>
+              <select id="rule-type" name="ruleType" [(ngModel)]="newRuleType">
+                <option value="disambiguation">disambiguation</option>
+                <option value="synonym">synonym</option>
+                <option value="date_scope">date_scope</option>
+                <option value="routing">routing</option>
+                <option value="correction">correction</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rule-hint">Rewrite Hint (terms added to search)</label>
+              <input id="rule-hint" type="text" name="hint" [(ngModel)]="newRuleHint" placeholder="e.g., 2024 Physics Hopfield Hinton" />
+            </div>
+            <div class="field">
+              <label for="rule-inst">Instruction for Planner</label>
+              <textarea id="rule-inst" name="inst" [(ngModel)]="newRuleInstruction" required></textarea>
+            </div>
+            <button type="submit" class="btn btn-primary" [disabled]="busy()">Save Rule</button>
+          </form>
+        </section>
+
+        <section class="card">
+          <h3>Ingest Custom Document</h3>
+          <form (ngSubmit)="submitIngest()">
+            <div class="field">
+              <label for="ingest-title">Document Title</label>
+              <input id="ingest-title" type="text" name="ingestTitle" [(ngModel)]="ingestTitle" required />
+            </div>
+            <div class="field">
+              <label for="ingest-content">Document Content</label>
+              <textarea id="ingest-content" name="ingestContent" [(ngModel)]="ingestContent" required></textarea>
+            </div>
+            <button type="submit" class="btn btn-primary" [disabled]="busy()">Index Into Stores</button>
+          </form>
+        </section>
+      </div>
+    }
+  }
+
+  <!-- TAB 4: LOGS & HEALTH -->
+  @if (activeTab() === 'logs') {
+    <section class="card">
+      <div class="row-inline" style="justify-content: space-between; margin-bottom: 0.75rem">
+        <h2>Backend Status &amp; Telemetry</h2>
+        <button type="button" class="btn" (click)="refreshLogs()">Refresh</button>
+      </div>
+      @if (readyInfo(); as r) {
+        <pre class="code-block">{{ prettyJson(r) }}</pre>
+      }
+    </section>
+
+    <section class="card">
+      <h2>Structured JSON Logs (Live Ring Buffer)</h2>
+      <div class="row-inline" style="margin-bottom: 0.75rem">
+        <select [(ngModel)]="logLevelFilter" style="width: auto">
+          <option value="">All Levels</option>
+          <option value="info">INFO</option>
+          <option value="warning">WARNING</option>
+          <option value="error">ERROR</option>
+        </select>
+        <input type="text" [(ngModel)]="logTraceFilter" placeholder="Filter by trace_id..." style="max-width: 260px" />
+        <button type="button" class="btn" (click)="refreshLogs()">Apply Filter</button>
+      </div>
+      <pre class="code-block" style="max-height: 360px; overflow: auto">{{ prettyJson(recentLogs()) }}</pre>
+    </section>
+
+    <section class="card">
+      <h2>Persisted Query Audit Trail</h2>
+      <div tabindex="0" role="region" aria-labelledby="audit-caption" class="table-wrapper">
+        <table class="data-table">
+          <caption id="audit-caption">Recent /query traces saved in SQL store</caption>
+          <thead>
+            <tr>
+              <th>Trace ID</th>
+              <th>Query</th>
+              <th>Route</th>
+              <th>Status</th>
+              <th>Score</th>
+              <th>Iter</th>
+              <th>ms</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (row of auditLogs(); track row['trace_id']) {
+              <tr>
+                <th class="mono">{{ row['trace_id'] }}</th>
+                <td>{{ row['query'] }}</td>
+                <td class="mono">{{ row['route'] }}</td>
+                <td><span [class]="statusBadgeClass(row['status'] + '')">{{ row['status'] }}</span></td>
+                <td>{{ row['grounding_score'] }}</td>
+                <td>{{ row['iterations'] }}</td>
+                <td>{{ row['latency_ms'] }}</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+  }
+
+  <!-- TAB 5: AUTHENTICATION -->
+  @if (activeTab() === 'auth') {
+    <section class="card" style="max-width: 480px; margin: 0 auto">
+      <h2>{{ authMode() === 'login' ? 'Sign In to VeriLoop Admin' : 'Create Viewer Account' }}</h2>
+      <p class="small muted">Administrator access protects ontology rule edits, metadata catalog updates, document ingestion, and dataset seeding.</p>
+
+      <form (ngSubmit)="submitAuth()">
+        @if (authMode() === 'register') {
+          <div class="field">
+            <label for="auth-fullname">Full Name</label>
+            <input id="auth-fullname" name="fullname" type="text" autocomplete="name" [(ngModel)]="authFullName" required minlength="2" />
+            <div class="error-msg">Error: Enter your name (at least 2 characters).</div>
+          </div>
+        }
+
+        <div class="field">
+          <label for="auth-email">Email Address</label>
+          <span id="email-hint" class="hint">Format: admin@veriloop.local</span>
+          <input
+            id="auth-email"
+            name="email"
+            type="email"
+            autocomplete="username"
+            spellcheck="false"
+            required
+            aria-describedby="email-hint"
+            [(ngModel)]="authEmail"
+          />
+          <div class="error-msg">Error: Enter a valid email address such as admin@veriloop.local.</div>
+        </div>
+
+        <div class="field">
+          <label for="auth-password">Password</label>
+          <span id="pw-hint" class="hint">Minimum 8 characters. Paste is allowed.</span>
+          <input
+            id="auth-password"
+            name="password"
+            [type]="showPassword() ? 'text' : 'password'"
+            [attr.autocomplete]="authMode() === 'login' ? 'current-password' : 'new-password'"
+            required
+            minlength="8"
+            aria-describedby="pw-hint"
+            [(ngModel)]="authPassword"
+          />
+          <div class="error-msg">Error: Password must be at least 8 characters long.</div>
+          <label class="small row-inline" style="gap: 0.35rem; margin-top: 0.2rem">
+            <input type="checkbox" [ngModel]="showPassword()" (ngModelChange)="showPassword.set($event)" [ngModelOptions]="{ standalone: true }" />
+            Show password
+          </label>
+        </div>
+
+        <div class="row-inline" style="justify-content: space-between">
+          <button type="submit" class="btn btn-primary" [disabled]="busy()">
+            {{ authMode() === 'login' ? 'Sign In' : 'Create Account' }}
+          </button>
+          <button
+            type="button"
+            class="btn"
+            (click)="authMode.set(authMode() === 'login' ? 'register' : 'login')"
+          >
+            {{ authMode() === 'login' ? 'Need an account?' : 'Back to Sign In' }}
+          </button>
+        </div>
+      </form>
+
+      <div class="stat-box" style="margin-top: 1rem">
+        <div class="stat-label">Local Demo Credentials</div>
+        <div class="small mono" style="margin-top: 0.25rem">
+          Admin: admin&#64;veriloop.local / VeriLoopAdmin!2026<br />
+          Viewer: demo&#64;veriloop.local / VeriLoopDemo!2026
+        </div>
+      </div>
+    </section>
+  }
+
+  <!-- Native modal dialog for destructive rule deletion -->
+  <dialog #deleteDialog class="confirm-dialog" aria-labelledby="delete-rule-title" (close)="onDeleteDialogClose()">
+    <h1 id="delete-rule-title" style="font-size: 1.1rem; margin: 0 0 0.5rem">Delete ontology rule?</h1>
+    <p class="small muted">
+      Remove rule <strong class="mono">{{ pendingDeleteRule()?.pattern }}</strong>? Future queries will no longer receive this disambiguation hint.
+    </p>
+    <form method="dialog" class="row-inline" style="justify-content: flex-end; margin-top: 1rem">
+      <button type="submit" value="cancel" class="btn" autofocus>Cancel</button>
+      <button type="submit" value="confirm" class="btn btn-danger">Delete Rule</button>
+    </form>
+  </dialog>
+</div>
