@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="VeriLoop Icon">
+  <defs>
+    <linearGradient id="vl-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6D28D9"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#vl-grad)"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M47 26a16 16 0 0 0-28.5-7"/>
+    <path d="M18 13v7h7"/>
+    <path d="M17 38a16 16 0 0 0 28.5 7"/>
+    <path d="M46 51v-7h-7"/>
+    <path d="M24 32.5l5.5 5.5L41 26.5" stroke="#F5F3FF" stroke-width="3.2"/>
+  </g>
+</svg>
