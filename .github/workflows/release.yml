@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Git tag to release (for example v0.1.0). Leave blank to use triggered ref."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  verify:
+    name: Verify Version Consistency & Tests
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Resolve ref
+        id: ref
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "target_ref=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "target_ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.target_ref }}
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --locked --dev
+
+      - name: Check version consistency across __init__.py, pyproject.toml, and tag
+        id: meta
+        shell: bash
+        run: |
+          eval "$(uv run python - <<'PY'
+          import os, pathlib, re
+
+          init_text = pathlib.Path("src/veriloop/__init__.py").read_text(encoding="utf-8")
+          init_ver = re.search(r'__version__\s*=\s*"([^"]+)"', init_text).group(1)
+
+          pyproj_text = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          pyproj_ver = re.search(r'^version\s*=\s*"([^"]+)"', pyproj_text, re.M).group(1)
+
+          assert init_ver == pyproj_ver, (
+              f"Version mismatch: __init__.py={init_ver}, pyproject.toml={pyproj_ver}"
+          )
+
+          raw_ref = "${{ inputs.tag }}" or os.environ.get("GITHUB_REF_NAME", "")
+          if raw_ref.startswith("v"):
+              tag_ver = raw_ref[1:]
+              assert tag_ver == init_ver, f"Tag {raw_ref} != package version {init_ver}"
+              tag_name = raw_ref
+          else:
+              tag_name = f"v{init_ver}"
+
+          print(f"VER={init_ver}")
+          print(f"TAG={tag_name}")
+          PY
+          )"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Run Ruff lint
+        run: uv run ruff check src tests scripts
+
+      - name: Run Pytest suite
+        env:
+          VERILOOP_BACKEND_MODE: local
+          EMBEDDING_PROVIDER: hash
+          ML_MODELS_ENABLED: "false"
+        run: uv run pytest -v
+
+  build-python:
+    name: Build Wheel & Source Distribution
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Build distributions
+        run: uv build
+
+      - name: Upload Python artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          retention-days: 14
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+
+  publish-ghcr:
+    name: Build & Push Docker Images to GHCR
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/veriloop-api:${{ needs.verify.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/veriloop-api:latest
+
+      - name: Build and push UI image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/veriloop-ui:${{ needs.verify.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/veriloop-ui:latest
+
+  github-release:
+    name: Create GitHub Release
+    needs: [verify, build-python, publish-ghcr]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Python artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: VeriLoop ${{ needs.verify.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
