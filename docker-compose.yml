@@ -1,0 +1,351 @@
+# VeriLoop Production-Grade Scalable Docker Compose Stack
+# All host ports were checked against occupied Windows ports (5432, 5433, 5434, 8000, 11434).
+#
+# Profiles:
+#   default (core): yugabytedb, redis, minio, etcd, milvus, veriloop-api, veriloop-ui
+#   langfuse:       langfuse-db, langfuse
+#   elk:            elasticsearch, logstash, kibana
+#   gpu:            vllm (requires NVIDIA GPU + NVIDIA Container Toolkit)
+#
+# Usage examples:
+#   Core stack:         docker compose up -d --build
+#   Core + Langfuse:    docker compose --profile langfuse up -d --build
+#   Core + ELK:         docker compose --profile elk up -d --build
+#   Full CPU stack:     docker compose --profile langfuse --profile elk up -d --build
+#   With GPU vLLM:      docker compose --profile gpu up -d
+
+services:
+  # --- YugabyteDB (PostgreSQL-compatible distributed SQL) ---
+  yugabytedb:
+    image: yugabytedb/yugabyte:2.20.7.0-b58
+    container_name: veriloop-yugabytedb
+    command: >
+      bin/yugabyted start
+      --daemon=false
+      --base_dir=/home/yugabyte/yb_data
+      --tserver_flags=ysql_max_connections=100
+    ports:
+      - "15435:5433"   # YSQL API (avoids host Postgres on 5432/5433/5434)
+      - "17000:7000"   # Master Admin UI
+      - "19002:9000"   # TServer Admin UI
+    volumes:
+      - yugabyte_data:/home/yugabyte/yb_data
+      - ./infra/postgres/init-metadata.sql:/docker-entrypoint-initdb.d/init-metadata.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bin/ysqlsh -h 127.0.0.1 -p 5433 -U yugabyte -d yugabyte -c 'SELECT 1' || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  # --- Redis (hot ontology rule cache & rate-limit state) ---
+  redis:
+    image: redis:7.4-alpine
+    container_name: veriloop-redis
+    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+    ports:
+      - "16379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  # --- MinIO (S3-compatible object storage for raw datasets & Milvus backing) ---
+  minio:
+    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    container_name: veriloop-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin123}
+    ports:
+      - "19000:9000"   # S3 API
+      - "19001:9001"   # Web Console
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  # --- etcd (coordination metadata store required by Milvus) ---
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.16
+    container_name: veriloop-etcd
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    command: >
+      etcd
+      -advertise-client-urls=http://127.0.0.1:2379
+      -listen-client-urls=http://0.0.0.0:2379
+      --data-dir /etcd
+    volumes:
+      - etcd_data:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  # --- Milvus Standalone (scalable HNSW vector database) ---
+  milvus:
+    image: milvusdb/milvus:v2.4.15
+    container_name: veriloop-milvus
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-minioadmin123}
+    ports:
+      - "19530:19530"  # gRPC vector API
+      - "19091:9091"   # Health / Prometheus metrics
+    volumes:
+      - milvus_data:/var/lib/milvus
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 20s
+      timeout: 10s
+      retries: 8
+      start_period: 40s
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  # --- VeriLoop FastAPI + LangGraph Microservice ---
+  veriloop-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: veriloop-api
+    environment:
+      VERILOOP_ENV: production
+      VERILOOP_BACKEND_MODE: production
+      VERILOOP_HOST: 0.0.0.0
+      VERILOOP_PORT: 8000
+      VERILOOP_CORS_ORIGINS: http://localhost:14200,http://127.0.0.1:14200,http://localhost:4200
+      DATABASE_URL: postgresql+psycopg://yugabyte:yugabyte@yugabytedb:5433/yugabyte
+      REDIS_URL: redis://redis:6379/0
+      MILVUS_HOST: milvus
+      MILVUS_PORT: 19530
+      MILVUS_COLLECTION: ${MILVUS_COLLECTION:-veriloop_knowledge}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin123}
+      MINIO_BUCKET: ${MINIO_BUCKET:-veriloop-raw-data}
+      MINIO_SECURE: "false"
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://10.210.8.154:8080/v1}
+      LLM_MODEL: ${LLM_MODEL:-google/gemma-4-26B-A4B-it-qat-q4_0-gguf}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_TOKEN_MODE: ${LLM_TOKEN_MODE:-auto}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-0}
+      LLM_CONTEXT_WINDOW: ${LLM_CONTEXT_WINDOW:-0}
+      CHUNK_SIZE: ${CHUNK_SIZE:-0}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-0}
+      LLM_FALLBACK_BASE_URL: ${LLM_FALLBACK_BASE_URL:-http://host.docker.internal:11434/v1}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-qwen2.5:7b}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-ollama}
+      EMBEDDING_BASE_URL: http://host.docker.internal:11434
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text:latest}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-768}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-this-secret-key-before-production-deployment-32chars}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@veriloop.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-VeriLoopAdmin!2026}
+      VIEWER_EMAIL: ${VIEWER_EMAIL:-demo@veriloop.local}
+      VIEWER_PASSWORD: ${VIEWER_PASSWORD:-VeriLoopDemo!2026}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: json
+      LOG_FILE_PATH: /app/logs/veriloop.jsonl
+      LOGSTASH_HTTP_URL: ${DOCKER_LOGSTASH_URL:-http://logstash:5000}
+      LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+      LANGFUSE_HOST: http://langfuse:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+    ports:
+      - "18000:8000"   # Avoids port 8000 used by smart-committer
+    volumes:
+      - ./logs:/app/logs
+      - ./data/seed:/app/data/seed
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      yugabytedb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  # --- VeriLoop Angular Web Dashboard + Auth Console ---
+  veriloop-ui:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: veriloop-ui
+    ports:
+      - "14200:80"
+    depends_on:
+      - veriloop-api
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  # --- Langfuse v2 Observability (Profile: langfuse) ---
+  langfuse-db:
+    image: postgres:16-alpine
+    profiles: ["langfuse", "full"]
+    container_name: veriloop-langfuse-db
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: ${LANGFUSE_DB_PASSWORD:-langfuse_dev_pw}
+      POSTGRES_DB: langfuse
+    volumes:
+      - langfuse_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  langfuse:
+    image: langfuse/langfuse:2
+    profiles: ["langfuse", "full"]
+    container_name: veriloop-langfuse
+    environment:
+      DATABASE_URL: postgresql://langfuse:${LANGFUSE_DB_PASSWORD:-langfuse_dev_pw}@langfuse-db:5432/langfuse
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-veriloop-langfuse-nextauth-secret-change-in-prod}
+      SALT: ${LANGFUSE_SALT:-veriloop-langfuse-salt-change-in-prod}
+      NEXTAUTH_URL: http://localhost:13000
+      TELEMETRY_ENABLED: "false"
+    ports:
+      - "13000:3000"
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  # --- ELK Stack: Elasticsearch + Logstash + Kibana (Profile: elk) ---
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.16.1
+    profiles: ["elk", "full"]
+    container_name: veriloop-elasticsearch
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "19200:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.16.1
+    profiles: ["elk", "full"]
+    container_name: veriloop-logstash
+    environment:
+      LS_JAVA_OPTS: "-Xms256m -Xmx256m"
+    ports:
+      - "15000:5000"   # HTTP JSON log ingestion
+      - "15044:5044"   # Beats input
+    volumes:
+      - ./infra/logstash/pipeline:/usr/share/logstash/pipeline:ro
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.16.1
+    profiles: ["elk", "full"]
+    container_name: veriloop-kibana
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      NODE_OPTIONS: "--max-old-space-size=512"
+    ports:
+      - "15601:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+  # --- vLLM Self-Hosted Inference Server (Profile: gpu - requires NVIDIA CUDA GPU) ---
+  vllm:
+    image: vllm/vllm-openai:latest
+    profiles: ["gpu"]
+    container_name: veriloop-vllm
+    command: --model Qwen/Qwen2.5-7B-Instruct --max-model-len 8192 --port 8000
+    ports:
+      - "18080:8000"
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    networks:
+      - veriloop-net
+
+volumes:
+  yugabyte_data:
+  redis_data:
+  minio_data:
+  etcd_data:
+  milvus_data:
+  langfuse_db_data:
+  es_data:
+  hf_cache:
+
+networks:
+  veriloop-net:
+    driver: bridge
