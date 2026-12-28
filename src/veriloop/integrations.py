@@ -19,7 +19,11 @@ from veriloop.schemas import RetrievedChunk, RuleRecord, SqlExecutionTrace
 logger = get_logger("veriloop.integrations")
 
 
-def heuristic_sql_from_contract(query: str, contract: dict[str, Any]) -> str | None:
+def heuristic_sql_from_contract(
+    query: str,
+    contract: dict[str, Any],
+    allow_generic_preview: bool = True,
+) -> str | None:
     """Build deterministic SQL grounded in SchemaPulse's /schema/context contract."""
     ql = query.lower()
     if re.search(r"\bdrop\s+table\b", ql):
@@ -104,7 +108,7 @@ def heuristic_sql_from_contract(query: str, contract: dict[str, Any]) -> str | N
             f"FROM lrit_ddp_regular_mst{where_sql} ORDER BY ch_dpth_m DESC LIMIT 20"
         )
 
-    if tables:
+    if tables and allow_generic_preview:
         first = next(iter(tables.values()))
         cols = [c["name"] for c in (first.get("allowed_columns") or [])[:5] if c.get("name")]
         col_sql = ", ".join(cols) if cols else "*"
@@ -245,11 +249,15 @@ class SchemaPulseClient:
         question: str,
         tenant_id: str,
         matched_rules: list[RuleRecord],
+        run_sql: bool = True,
     ) -> tuple[dict[str, Any] | None, SqlExecutionTrace | None, list[RetrievedChunk], bool]:
         """Fetch /schema/context, generate contract-grounded SQL, and run via /sandbox/query."""
         contract = self.get_schema_context(question=question, tenant_id=tenant_id)
         if not contract:
             return None, None, [], False
+
+        if not run_sql:
+            return contract, None, [], False
 
         chunks = self.format_context_chunks(contract)
         sql = self.generate_sql_for_contract(question, contract, matched_rules)
