@@ -37,7 +37,7 @@ def extract_claims(text: str) -> list[str]:
     raw_parts = re.split(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+|\n+", cleaned)
     claims: list[str] = []
     for part in raw_parts:
-        s = re.sub(r"^[-*#\d.)\s]+", "", part).strip()
+        s = re.sub(r"^[-*#\d.)\s]+", "", part).replace("**", "").strip()
         if len(s) < 12:
             continue
         if s.lower().startswith(("insufficient database records", "sources:", "note:")):
