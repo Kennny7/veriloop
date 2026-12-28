@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -66,6 +68,9 @@ class OpenAICompatibleLLMClient:
         self._down_until: dict[str, float] = {}
         self._profiles: dict[str, ModelProfile] = {}
         self._active_key: str = "primary"
+        self._health_lock = threading.Lock()
+        self._health_cache: dict[str, Any] | None = None
+        self._health_checked_at: float = 0.0
 
     def _candidate_by_key(self, key: str) -> dict[str, str]:
         for cand in self.candidates:
@@ -284,8 +289,43 @@ class OpenAICompatibleLLMClient:
                 )
         return last_empty
 
-    def check_health(self) -> dict[str, Any]:
-        """Probe primary and all ordered fallback /models endpoints."""
+    def _probe_candidate(self, cand: dict[str, str], timeout: float = 1.2) -> tuple[dict[str, str], bool, str]:
+        base_url = cand["base_url"]
+        if not base_url:
+            return cand, False, "empty URL"
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                r = client.get(
+                    f"{base_url}/models",
+                    headers=self._headers(api_key=cand["api_key"]),
+                )
+                ok = r.status_code == 200
+                return cand, ok, "" if ok else f"HTTP {r.status_code}"
+        except Exception as exc:
+            return cand, False, str(exc)
+
+    def check_health(
+        self,
+        max_age_seconds: float = 30.0,
+        timeout: float = 1.2,
+    ) -> dict[str, Any]:
+        """Probe primary and all ordered fallback /models endpoints concurrently with short TTL cache."""
+        now = time.monotonic()
+        with self._health_lock:
+            if (
+                max_age_seconds > 0
+                and self._health_cache is not None
+                and (now - self._health_checked_at) < max_age_seconds
+            ):
+                return dict(self._health_cache)
+
+        cands = list(self.candidates)
+        if len(cands) <= 1:
+            results = [self._probe_candidate(c, timeout=timeout) for c in cands]
+        else:
+            with ThreadPoolExecutor(max_workers=len(cands)) as pool:
+                results = list(pool.map(lambda c: self._probe_candidate(c, timeout=timeout), cands))
+
         endpoints: list[dict[str, Any]] = []
         status: dict[str, Any] = {
             "primary_url": self.primary_base,
@@ -295,32 +335,13 @@ class OpenAICompatibleLLMClient:
         any_fb_ok = False
         first_fb_error = ""
 
-        for cand in self.candidates:
+        for cand, ok, err in results:
             key = cand["key"]
-            base_url = cand["base_url"]
-            model = cand["model"]
-            ok = False
-            err = ""
-            if base_url:
-                try:
-                    with httpx.Client(timeout=3.0) as client:
-                        r = client.get(
-                            f"{base_url}/models",
-                            headers=self._headers(api_key=cand["api_key"]),
-                        )
-                        ok = r.status_code == 200
-                        if not ok:
-                            err = f"HTTP {r.status_code}"
-                except Exception as exc:
-                    err = str(exc)
-            else:
-                err = "empty URL"
-
             endpoints.append(
                 {
                     "key": key,
-                    "base_url": base_url,
-                    "model": model,
+                    "base_url": cand["base_url"],
+                    "model": cand["model"],
                     "ok": ok,
                     "active": key == self._active_key,
                     **({"error": err} if err else {}),
@@ -336,8 +357,8 @@ class OpenAICompatibleLLMClient:
                 elif not first_fb_error:
                     first_fb_error = err
 
-        if len(self.candidates) > 1:
-            fb_first = self.candidates[1]
+        if len(cands) > 1:
+            fb_first = cands[1]
             status["fallback_url"] = self.fallback_base or fb_first["base_url"]
             status["fallback_model"] = self.fallback_model or fb_first["model"]
             status["fallback_ok"] = any_fb_ok
@@ -345,7 +366,10 @@ class OpenAICompatibleLLMClient:
                 status["fallback_error"] = first_fb_error
 
         status["endpoints"] = endpoints
-        return status
+        with self._health_lock:
+            self._health_cache = status
+            self._health_checked_at = time.monotonic()
+        return dict(status)
 
 
 def extract_json_object(text: str) -> dict[str, Any] | None:
