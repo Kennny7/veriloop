@@ -11,6 +11,7 @@ import numpy as np
 from veriloop.config import Settings
 from veriloop.logging_setup import get_logger
 from veriloop.schemas import RetrievedChunk
+from veriloop.storage.bm25_store import matches_metadata_filter
 from veriloop.storage.embeddings import EmbeddingClient
 
 logger = get_logger("veriloop.vector_store")
@@ -55,6 +56,8 @@ class VectorStore:
 
     def _save_local_cache(self) -> None:
         if not self._local_vectors:
+            if self._cache_path.exists():
+                self._cache_path.unlink(missing_ok=True)
             return
         try:
             self._cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -176,6 +179,29 @@ class VectorStore:
         self._save_local_cache()
         return len(docs)
 
+    def delete_by_source(self, source_id: str, tenant_id: str | None = None) -> int:
+        if self._milvus is not None:
+            try:
+                safe_sid = source_id.replace('"', "")
+                self._milvus.delete(f'source_id == "{safe_sid}"')
+                self._milvus.flush()
+            except Exception as exc:
+                logger.warning("milvus_delete_failed", source_id=source_id, error=str(exc))
+
+        to_remove: list[str] = []
+        for cid, doc in self._local_records.items():
+            meta = doc.get("metadata") or {}
+            same_source = str(doc.get("source_id", "")) == source_id
+            same_tenant = tenant_id is None or str(meta.get("tenant_id", "")).lower() == tenant_id.lower()
+            if same_source and same_tenant:
+                to_remove.append(cid)
+        for cid in to_remove:
+            self._local_records.pop(cid, None)
+            self._local_vectors.pop(cid, None)
+        if to_remove:
+            self._save_local_cache()
+        return len(to_remove)
+
     def search(
         self,
         query: str,
@@ -188,11 +214,16 @@ class VectorStore:
         if self._milvus is not None:
             try:
                 expr = _build_milvus_expr(metadata_filter)
+                has_extra_filter = bool(
+                    metadata_filter
+                    and any(k not in ("category", "award_year") and v not in (None, "") for k, v in metadata_filter.items())
+                )
+                fetch_limit = max(top_k * 6, 60) if has_extra_filter else top_k
                 results = self._milvus.search(
                     data=[q_vec],
                     anns_field="embedding",
-                    param={"metric_type": "COSINE", "params": {"ef": max(64, top_k * 4)}},
-                    limit=top_k,
+                    param={"metric_type": "COSINE", "params": {"ef": max(64, fetch_limit * 2)}},
+                    limit=fetch_limit,
                     expr=expr or None,
                     output_fields=[
                         "chunk_id",
@@ -213,6 +244,12 @@ class VectorStore:
                         meta = json.loads(meta_raw)
                     except Exception:
                         meta = {}
+                    doc_stub = {
+                        "chunk_id": str(ent.get("chunk_id")),
+                        "source_id": str(ent.get("source_id")),
+                    }
+                    if metadata_filter and not matches_metadata_filter(meta, doc_stub, metadata_filter):
+                        continue
                     chunks.append(
                         RetrievedChunk(
                             chunk_id=str(ent.get("chunk_id")),
@@ -224,6 +261,8 @@ class VectorStore:
                             dense_score=round(score, 4),
                         )
                     )
+                    if len(chunks) >= top_k:
+                        break
                 return chunks
             except Exception as exc:
                 logger.warning("milvus_search_failed", error=str(exc))
@@ -238,7 +277,7 @@ class VectorStore:
         scored: list[tuple[float, dict[str, Any]]] = []
         for cid, vec in self._local_vectors.items():
             doc = self._local_records[cid]
-            if metadata_filter and not _local_filter_match(doc.get("metadata") or {}, metadata_filter):
+            if metadata_filter and not matches_metadata_filter(doc.get("metadata") or {}, doc, metadata_filter):
                 continue
             sim = float(np.dot(q_arr, vec))
             if sim >= score_threshold:
@@ -292,15 +331,4 @@ def _build_milvus_expr(metadata_filter: dict[str, Any] | None) -> str:
 
 
 def _local_filter_match(meta: dict[str, Any], metadata_filter: dict[str, Any]) -> bool:
-    for key, val in metadata_filter.items():
-        if val in (None, ""):
-            continue
-        actual = meta.get(key)
-        if actual is None:
-            return False
-        if isinstance(actual, str) and isinstance(val, str):
-            if actual.lower() != val.lower():
-                return False
-        elif actual != val:
-            return False
-    return True
+    return matches_metadata_filter(meta, {}, metadata_filter)
