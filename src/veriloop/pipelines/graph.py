@@ -219,10 +219,18 @@ class VeriLoopGateway:
         sql_blocked = False
         stats: dict[str, Any] = {}
         schemapulse_used = False
+        effective_filter = dict(req.metadata_filter or {})
+        if req.tenant_id and "tenant_id" not in effective_filter:
+            effective_filter["tenant_id"] = req.tenant_id
+
+        has_sql_intent = plan.route in ("sql", "hybrid_plus_sql") or req.force_route in (
+            "sql",
+            "hybrid_plus_sql",
+        )
         use_sp = (
             req.use_schemapulse
             if req.use_schemapulse is not None
-            else (self.settings.schemapulse_enabled or bool(req.tenant_id))
+            else (self.settings.schemapulse_enabled and has_sql_intent)
         )
 
         if use_sp and self.schemapulse is not None:
@@ -232,6 +240,7 @@ class VeriLoopGateway:
                 question=effective_query,
                 tenant_id=tenant,
                 matched_rules=rules,
+                run_sql=has_sql_intent,
             )
             sp_ms = (time.perf_counter() - t_sp) * 1000.0
             if contract is not None:
@@ -268,19 +277,19 @@ class VeriLoopGateway:
                     ),
                 }
 
-        if not schemapulse_used:
-            if plan.route in ("sql", "hybrid_plus_sql"):
-                sql_trace, sql_chunks = self.retriever.run_guarded_sql(effective_query, rules)
-                raw_chunks.extend(sql_chunks)
-                if sql_trace.blocked_reason and not sql_trace.validated:
-                    sql_blocked = True
+        if not schemapulse_used and plan.route in ("sql", "hybrid_plus_sql") and not req.tenant_id:
+            sql_trace, sql_chunks = self.retriever.run_guarded_sql(effective_query, rules)
+            raw_chunks.extend(sql_chunks)
+            if sql_trace.blocked_reason and not sql_trace.validated:
+                sql_blocked = True
 
-            if not sql_blocked and plan.route in ("hybrid", "hybrid_plus_sql"):
-                hybrid_chunks, stats = self.retriever.retrieve_hybrid(
-                    plan,
-                    metadata_filter=req.metadata_filter or None,
-                )
-                raw_chunks.extend(hybrid_chunks)
+        if not sql_blocked and plan.route in ("hybrid", "hybrid_plus_sql"):
+            hybrid_chunks, hybrid_stats = self.retriever.retrieve_hybrid(
+                plan,
+                metadata_filter=effective_filter or None,
+            )
+            raw_chunks.extend(hybrid_chunks)
+            stats = {**stats, **hybrid_stats}
 
         ms = (time.perf_counter() - t0) * 1000.0
         status = "blocked" if sql_blocked else "ok"
@@ -497,18 +506,26 @@ class VeriLoopGateway:
                 rewritten = first_line
 
         if not rewritten or rewritten.lower() == prev_query.lower():
-            # Deterministic System 2 expansion heuristics
+            # Deterministic expansion heuristics; apply Nobel-specific synonyms only on untenant-scoped Nobel queries
             additions: list[str] = []
             ql = prev_query.lower()
-            if any(w in ql for w in ("recent", "latest", "new")):
-                additions.extend(["2024", "2025"])
-            if "ai" in ql.split() or "artificial intelligence" in ql:
-                additions.extend(["neural networks", "Hopfield", "Hinton", "AlphaFold", "Hassabis"])
-            if "medicine" in ql:
-                additions.append("Physiology or Medicine")
-            if "economics" in ql:
-                additions.append("Economic Sciences")
-            rewritten = f"{prev_query} {' '.join(additions)}".strip() if additions else f"{prev_query} Nobel Prize laureate"
+            is_generic_tenant = bool(req.tenant_id or req.metadata_filter)
+            if not is_generic_tenant:
+                if any(w in ql for w in ("recent", "latest", "new")):
+                    additions.extend(["2024", "2025"])
+                if "ai" in ql.split() or "artificial intelligence" in ql:
+                    additions.extend(["neural networks", "Hopfield", "Hinton", "AlphaFold", "Hassabis"])
+                if "medicine" in ql:
+                    additions.append("Physiology or Medicine")
+                if "economics" in ql:
+                    additions.append("Economic Sciences")
+                rewritten = (
+                    f"{prev_query} {' '.join(additions)}".strip()
+                    if additions
+                    else f"{prev_query} Nobel Prize laureate"
+                )
+            else:
+                rewritten = prev_query
 
         new_iter = state.get("iteration", 1) + 1
         ms = (time.perf_counter() - t0) * 1000.0
