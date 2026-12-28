@@ -404,6 +404,31 @@ class SqlStore:
             )
         return docs
 
+    def delete_documents_by_source(self, source_id: str, tenant_id: str | None = None) -> int:
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(documents_table.c.chunk_id, documents_table.c.metadata_json).where(
+                    documents_table.c.source_id == source_id
+                )
+            ).fetchall()
+            target_ids: list[str] = []
+            for cid, meta_raw in rows:
+                if tenant_id is None:
+                    target_ids.append(str(cid))
+                else:
+                    try:
+                        meta = json.loads(meta_raw or "{}")
+                    except Exception:
+                        meta = {}
+                    if str(meta.get("tenant_id", "")).lower() == tenant_id.lower():
+                        target_ids.append(str(cid))
+            if not target_ids:
+                return 0
+            res = conn.execute(
+                delete(documents_table).where(documents_table.c.chunk_id.in_(target_ids))
+            )
+            return int(res.rowcount or len(target_ids))
+
     def get_table_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         with self.engine.connect() as conn:
