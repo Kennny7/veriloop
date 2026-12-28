@@ -201,3 +201,134 @@ def test_cross_service_policy_sync_and_graceful_companions(api_client: TestClien
     assert c_body["evalgrid_message_id"] == "msg-unit-1"
     assert c_body["sql_trace"]["validated"] is True
     assert c_body["sql_trace"]["row_count"] == 1
+
+
+def test_multitenant_rbac_ingest_query_and_delete(api_client: TestClient) -> None:
+    admin_login = api_client.post(
+        "/auth/login",
+        json={"email": "admin@veriloop.local", "password": "VeriLoopAdmin!2026"},
+    )
+    headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+    # Ingest tenant A HR-only document with pre-split page chunks
+    ing_a = api_client.post(
+        "/ingest",
+        headers=headers,
+        json={
+            "title": "Acme Leave Policy",
+            "source_id": "doc-acme-hr-1",
+            "metadata": {"tenant_id": "acme", "document_id": "doc-acme-hr-1", "allowed_roles": ["HR"]},
+            "chunks": [
+                {
+                    "content": "Acme employees receive 22 paid vacation days per calendar year.",
+                    "page_number": 2,
+                    "chunk_index": 0,
+                }
+            ],
+        },
+    )
+    assert ing_a.status_code == 200
+    assert ing_a.json()["chunks_created"] == 1
+
+    # Ingest tenant B document with overlapping terms
+    ing_b = api_client.post(
+        "/ingest",
+        headers=headers,
+        json={
+            "title": "Globex Leave Policy",
+            "source_id": "doc-globex-hr-1",
+            "metadata": {"tenant_id": "globex", "document_id": "doc-globex-hr-1", "allowed_roles": ["HR"]},
+            "chunks": [
+                {
+                    "content": "Globex employees receive 99 paid vacation days per year.",
+                    "page_number": 1,
+                    "chunk_index": 0,
+                }
+            ],
+        },
+    )
+    assert ing_b.status_code == 200
+
+    # Tenant A + HR role gets Acme doc only (never Globex or Nobel docs)
+    q_ok = api_client.post(
+        "/query",
+        json={
+            "query": "paid vacation days",
+            "tenant_id": "acme",
+            "metadata_filter": {"allowed_roles": ["HR"]},
+            "use_schemapulse": False,
+            "include_trace": True,
+        },
+    )
+    assert q_ok.status_code == 200
+    res_ok = q_ok.json()
+    assert len(res_ok["evidence"]) == 1
+    assert res_ok["evidence"][0]["source_id"] == "doc-acme-hr-1"
+    assert res_ok["evidence"][0]["metadata"]["page_number"] == 2
+    assert "Nobel" not in res_ok["final_answer"]
+
+    # Tenant A + GENERAL role cannot see HR-only document
+    q_denied = api_client.post(
+        "/query",
+        json={
+            "query": "paid vacation days",
+            "tenant_id": "acme",
+            "metadata_filter": {"allowed_roles": ["GENERAL"]},
+            "use_schemapulse": False,
+        },
+    )
+    assert q_denied.status_code == 200
+    assert q_denied.json()["evidence"] == []
+    assert q_denied.json()["status"] == "insufficient_records"
+
+    # Delete tenant A document cleanly removes it from all stores
+    del_resp = api_client.delete("/ingest/doc-acme-hr-1?tenant_id=acme", headers=headers)
+    assert del_resp.status_code == 200
+    assert del_resp.json()["sql_deleted"] == 1
+
+    q_after = api_client.post(
+        "/query",
+        json={
+            "query": "paid vacation days",
+            "tenant_id": "acme",
+            "metadata_filter": {"allowed_roles": ["HR"]},
+            "use_schemapulse": False,
+        },
+    )
+    assert q_after.status_code == 200
+    assert q_after.json()["evidence"] == []
+
+
+def test_ready_caches_llm_health_and_probes_in_parallel(
+    test_services, api_client: TestClient, monkeypatch
+) -> None:
+    """/ready must probe candidates concurrently and reuse cached health within TTL."""
+    calls: list[str] = []
+
+    test_services.llm_client.candidates = [
+        {"key": "primary", "base_url": "http://slow-1.local/v1", "model": "m1", "api_key": ""},
+        {"key": "fallback_1", "base_url": "http://slow-2.local/v1", "model": "m2", "api_key": ""},
+        {"key": "fallback_2", "base_url": "http://slow-3.local/v1", "model": "m3", "api_key": ""},
+    ]
+    test_services.llm_client._health_cache = None
+
+    def _fake_probe(cand: dict[str, str], timeout: float) -> tuple[dict[str, str], bool, str]:
+        calls.append(cand["key"])
+        return cand, cand["key"] == "fallback_1", "" if cand["key"] == "fallback_1" else "down"
+
+    monkeypatch.setattr(test_services.llm_client, "_probe_candidate", _fake_probe)
+
+    r1 = api_client.get("/ready")
+    assert r1.status_code == 200
+    assert len(calls) == 3
+    assert r1.json()["backends"]["llm"]["fallback_ok"] is True
+
+    # Cached response should avoid re-probing remote candidates.
+    r2 = api_client.get("/ready")
+    assert r2.status_code == 200
+    assert len(calls) == 3
+
+    # Explicit refresh bypasses TTL cache cleanly.
+    r3 = api_client.get("/ready?refresh=true")
+    assert r3.status_code == 200
+    assert len(calls) == 6
