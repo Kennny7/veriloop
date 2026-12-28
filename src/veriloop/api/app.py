@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -220,6 +222,15 @@ def create_app(
             app.state.services = services
         else:
             app.state.services = build_services(cfg, auto_seed=auto_seed)
+            if cfg.veriloop_env != "test":
+                def _warm_llm() -> None:
+                    try:
+                        app.state.services.llm_client.check_health(max_age_seconds=0.0, timeout=1.2)
+                        app.state.services.llm_client.get_active_profile(probe_remote=True)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_warm_llm, name="veriloop-llm-warmup", daemon=True).start()
         logger.info("veriloop_started", version=__version__, mode=cfg.veriloop_backend_mode)
         yield
         logger.info("veriloop_stopped")
@@ -270,13 +281,25 @@ def create_app(
         return {"status": "ok", "service": __app_name__, "version": __version__}
 
     @app.get("/ready", tags=["Operations"])
-    def ready(request: Request) -> dict[str, Any]:
+    def ready(
+        request: Request,
+        refresh: bool = Query(default=False, description="Force live remote probe instead of cached LLM health."),
+    ) -> dict[str, Any]:
         s = svc(request)
         sql_h = s.sql_store.health()
         vec_h = s.vector_store.health()
         obj_h = s.object_store.health()
         cache_h = s.cache_store.health()
-        llm_h = s.llm_client.check_health()
+        max_age = 0.0 if refresh else 30.0
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_llm = pool.submit(s.llm_client.check_health, max_age_seconds=max_age)
+            f_prof = pool.submit(s.llm_client.get_active_profile, probe_remote=True)
+            f_sp = pool.submit(s.schemapulse.health)
+            f_eg = pool.submit(s.evalgrid.health)
+            llm_h = f_llm.result()
+            llm_profile = f_prof.result().to_dict()
+            sp_h = f_sp.result()
+            eg_h = f_eg.result()
         return {
             "status": "ready" if sql_h.get("ok") else "degraded",
             "version": __version__,
@@ -288,15 +311,15 @@ def create_app(
                 "object_store": obj_h,
                 "cache": cache_h,
                 "llm": llm_h,
-                "llm_profile": s.llm_client.get_active_profile(probe_remote=True).to_dict(),
+                "llm_profile": llm_profile,
                 "reranker": s.retriever.reranker.backend_name,
                 "nli": s.auditor.backend_name,
                 "langfuse": {"enabled": s.tracer.enabled},
                 "logstash_enabled": bool(s.settings.logstash_http_url),
             },
             "companions": {
-                "schemapulse": s.schemapulse.health(),
-                "evalgrid": s.evalgrid.health(),
+                "schemapulse": sp_h,
+                "evalgrid": eg_h,
             },
             "policy": {
                 "entailment_threshold": s.settings.entailment_threshold,
@@ -353,7 +376,10 @@ def create_app(
                 settings=s.settings,
                 force_route="hybrid",
             )
-            raw, _ = s.retriever.retrieve_hybrid(plan)
+            eff_filter = dict(payload.metadata_filter or {})
+            if payload.tenant_id and "tenant_id" not in eff_filter:
+                eff_filter["tenant_id"] = payload.tenant_id
+            raw, _ = s.retriever.retrieve_hybrid(plan, metadata_filter=eff_filter or None)
             evidence = s.retriever.reranker.rerank(
                 lookup_query, raw, top_k=s.settings.rerank_top_k
             )
@@ -386,28 +412,63 @@ def create_app(
         s = svc(request)
         from veriloop.ingestion.nobel_loader import chunk_text
 
+        if not payload.chunks and len(payload.content.strip()) < 10:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Provide either 'chunks' or 'content' (minimum 10 characters).",
+            )
+
         base_id = payload.source_id or f"custom-{uuid.uuid4().hex[:10]}"
+        tenant_scope = str(payload.metadata.get("tenant_id", "")).strip() or None
+        if payload.source_id:
+            s.sql_store.delete_documents_by_source(base_id, tenant_id=tenant_scope)
+            s.bm25_index.delete_by_source(base_id, tenant_id=tenant_scope)
+            s.vector_store.delete_by_source(base_id, tenant_id=tenant_scope)
+
         chunk_size, chunk_overlap = s.llm_client.active_chunk_config
-        pieces = chunk_text(payload.content, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-        chunks = [
-            {
-                "chunk_id": base_id if len(pieces) == 1 else f"{base_id}-part-{idx}",
-                "source_id": base_id,
-                "title": payload.title if len(pieces) == 1 else f"{payload.title} (part {idx})",
-                "content": piece,
-                "metadata": {
-                    **payload.metadata,
-                    "chunk_index": idx,
-                    "chunk_total": len(pieces),
-                    "chunk_size": chunk_size,
-                    "chunk_overlap": chunk_overlap,
-                },
-            }
-            for idx, piece in enumerate(pieces, start=1)
-        ]
+        if payload.chunks:
+            total = len(payload.chunks)
+            chunks = [
+                {
+                    "chunk_id": base_id if total == 1 else f"{base_id}-part-{idx}",
+                    "source_id": base_id,
+                    "title": item.title
+                    or (payload.title if total == 1 else f"{payload.title} (part {idx})"),
+                    "content": item.content,
+                    "metadata": {
+                        **payload.metadata,
+                        **item.metadata,
+                        "chunk_index": item.chunk_index if item.chunk_index is not None else idx,
+                        "page_number": item.page_number,
+                        "chunk_total": total,
+                    },
+                }
+                for idx, item in enumerate(payload.chunks, start=1)
+            ]
+            raw_archive = "\n\n".join(item.content for item in payload.chunks)
+        else:
+            pieces = chunk_text(payload.content, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+            chunks = [
+                {
+                    "chunk_id": base_id if len(pieces) == 1 else f"{base_id}-part-{idx}",
+                    "source_id": base_id,
+                    "title": payload.title if len(pieces) == 1 else f"{payload.title} (part {idx})",
+                    "content": piece,
+                    "metadata": {
+                        **payload.metadata,
+                        "chunk_index": idx,
+                        "chunk_total": len(pieces),
+                        "chunk_size": chunk_size,
+                        "chunk_overlap": chunk_overlap,
+                    },
+                }
+                for idx, piece in enumerate(pieces, start=1)
+            ]
+            raw_archive = payload.content
+
         s.object_store.put_bytes(
             f"uploads/{base_id}.txt",
-            f"{payload.title}\n\n{payload.content}".encode(),
+            f"{payload.title}\n\n{raw_archive}".encode(),
             content_type="text/plain",
         )
         s.sql_store.upsert_documents(chunks)
@@ -423,11 +484,38 @@ def create_app(
         )
         return {
             "status": "indexed",
+            "source_id": base_id,
             "chunk_id": base_id,
             "chunks_created": len(chunks),
             "chunk_size": chunk_size,
             "chunk_overlap": chunk_overlap,
             "bm25_count": s.bm25_index.count,
+        }
+
+    @app.delete("/ingest/{source_id}", tags=["Data Management"])
+    def delete_ingested_document(
+        source_id: str,
+        request: Request,
+        tenant_id: str | None = Query(default=None),
+        _admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        s = svc(request)
+        sql_deleted = s.sql_store.delete_documents_by_source(source_id, tenant_id=tenant_id)
+        bm25_deleted = s.bm25_index.delete_by_source(source_id, tenant_id=tenant_id)
+        vec_deleted = s.vector_store.delete_by_source(source_id, tenant_id=tenant_id)
+        logger.info(
+            "document_deleted",
+            source_id=source_id,
+            tenant_id=tenant_id,
+            deleted_chunks=max(sql_deleted, bm25_deleted, vec_deleted),
+        )
+        return {
+            "deleted": True,
+            "source_id": source_id,
+            "tenant_id": tenant_id,
+            "sql_deleted": sql_deleted,
+            "bm25_deleted": bm25_deleted,
+            "vector_deleted": vec_deleted,
         }
 
     @app.post("/seed", tags=["Data Management"])
