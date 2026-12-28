@@ -473,6 +473,7 @@ class AdaptiveRetriever:
             return "SELECT full_name, social_security_number FROM laureates LIMIT 10"
 
         catalog = self.sql_store.get_metadata_catalog()
+        catalog_tables = {rec.table_name.lower() for rec in catalog}
         schema_lines = [
             f"- {rec.table_name} ({', '.join(rec.allowed_columns)}): {rec.description}"
             for rec in catalog
@@ -491,7 +492,9 @@ class AdaptiveRetriever:
             candidate = re.sub(r"```(?:sql)?\s*", "", res.text).replace("```", "").strip()
             if candidate.upper().startswith(("SELECT", "WITH")):
                 return candidate
-        return _heuristic_sql_for_query(query)
+        if "prize_awards" in catalog_tables:
+            return _heuristic_sql_for_query(query)
+        return None
 
     def run_guarded_sql(
         self,
