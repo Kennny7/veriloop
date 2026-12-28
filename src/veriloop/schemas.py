@@ -138,6 +138,8 @@ class VerifyRequest(BaseModel):
     )
     contexts: list[str] = Field(default_factory=list)
     strict_mode: bool = True
+    tenant_id: str | None = None
+    metadata_filter: dict[str, Any] = Field(default_factory=dict)
 
 
 class VerifyResponse(BaseModel):
@@ -149,13 +151,24 @@ class VerifyResponse(BaseModel):
     latency_ms: float
 
 
+class IngestChunkItem(BaseModel):
+    """Pre-split chunk payload preserving caller page/chunk metadata."""
+
+    content: str = Field(..., min_length=1, max_length=100000)
+    title: str | None = None
+    chunk_index: int | None = None
+    page_number: int | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
 class IngestDocumentRequest(BaseModel):
     """Input payload for POST /ingest."""
 
     title: str = Field(..., min_length=1, max_length=300)
-    content: str = Field(..., min_length=10, max_length=100000)
+    content: str = Field(default="", max_length=500000)
     source_id: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    chunks: list[IngestChunkItem] = Field(default_factory=list)
 
 
 class RuleCreateRequest(BaseModel):
