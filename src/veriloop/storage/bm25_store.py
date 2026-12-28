@@ -77,6 +77,21 @@ class BM25Index:
         if len(combined) != len(existing_ids) or new_docs:
             self.set_documents(combined)
 
+    def delete_by_source(self, source_id: str, tenant_id: str | None = None) -> int:
+        kept: list[dict[str, Any]] = []
+        removed = 0
+        for d in self._docs:
+            meta = d.get("metadata") or {}
+            same_source = str(d.get("source_id", "")) == source_id
+            same_tenant = tenant_id is None or str(meta.get("tenant_id", "")).lower() == tenant_id.lower()
+            if same_source and same_tenant:
+                removed += 1
+            else:
+                kept.append(d)
+        if removed:
+            self.set_documents(kept)
+        return removed
+
     def search(
         self,
         query: str,
@@ -98,7 +113,7 @@ class BM25Index:
                 continue
             doc = self._docs[idx]
             meta = doc.get("metadata") or {}
-            if metadata_filter and not _matches_filter(meta, doc, metadata_filter):
+            if metadata_filter and not matches_metadata_filter(meta, doc, metadata_filter):
                 continue
             results.append(
                 RetrievedChunk(
@@ -120,21 +135,45 @@ class BM25Index:
         return len(self._docs)
 
 
-def _matches_filter(
+def _norm_val(v: Any) -> Any:
+    return v.strip().lower() if isinstance(v, str) else v
+
+
+def matches_metadata_filter(
     metadata: dict[str, Any], doc: dict[str, Any], metadata_filter: dict[str, Any]
 ) -> bool:
+    """Match scalar or list metadata values (supporting multi-tenant and RBAC role overlap)."""
     for key, val in metadata_filter.items():
         if val is None or val == "":
             continue
         actual = metadata.get(key, doc.get(key))
+        if isinstance(val, (list, tuple, set)):
+            if len(val) == 0:
+                return False
+            if actual is None:
+                return False
+            val_set = {_norm_val(x) for x in val}
+            if isinstance(actual, (list, tuple, set)):
+                actual_set = {_norm_val(x) for x in actual}
+                if not (actual_set & val_set):
+                    return False
+            elif _norm_val(actual) not in val_set:
+                return False
+            continue
         if actual is None:
             return False
-        if isinstance(actual, str) and isinstance(val, str):
-            if actual.lower() != val.lower():
+        if isinstance(actual, (list, tuple, set)):
+            if _norm_val(val) not in {_norm_val(x) for x in actual}:
                 return False
-        elif actual != val:
+        elif _norm_val(actual) != _norm_val(val):
             return False
     return True
+
+
+def _matches_filter(
+    metadata: dict[str, Any], doc: dict[str, Any], metadata_filter: dict[str, Any]
+) -> bool:
+    return matches_metadata_filter(metadata, doc, metadata_filter)
 
 
 def reciprocal_rank_fusion(
